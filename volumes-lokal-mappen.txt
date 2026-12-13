@@ -1,0 +1,64 @@
+DOCKER-VOLUMES LOKAL MAPPEN (BIND-MOUNT)
+========================================
+
+Prinzip
+-------
+  name:/pfad/im/container      -> benanntes Volume (/var/lib/docker/volumes)
+  ./ordner:/pfad/im/container  -> lokaler Ordner neben der docker-compose.yml
+
+Das ./ am Anfang ist Pflicht.
+
+
+Beispiel: Benutzerdateien von Nextcloud
+---------------------------------------
+Alle Befehle im Projektordner ausfuehren.
+
+1. Container stoppen (OHNE -v, sonst werden die Volumes geloescht!)
+
+     docker compose down
+
+2. Ordner anlegen und vorhandene Daten samt Rechten kopieren
+
+     mkdir -p data/nextcloud_data
+     sudo cp -a /var/lib/docker/volumes/nextcloud-schulung_nextcloud_data/_data/. data/nextcloud_data/
+
+3. docker-compose.yml beim Service nextcloud aendern
+
+     vorher:   - nextcloud_data:/var/www/html/data
+     nachher:  - ./data/nextcloud_data:/var/www/html/data
+
+   Unten im Block "volumes:" die Zeile nextcloud_data entfernen.
+
+4. Ordner von Git ausschliessen: in .gitignore eintragen
+
+     data/
+
+5. Starten und pruefen
+
+     docker compose up -d
+     docker compose ps
+     docker compose exec nextcloud ls -la /var/www/html/data
+
+
+Andere Volumes
+--------------
+Gleiches Vorgehen, nur Name und Pfad tauschen:
+
+  db_data          ./data/db:/var/lib/postgresql/data
+  nextcloud_app    ./data/nextcloud_app:/var/www/html
+  prometheus_data  ./data/prometheus:/prometheus
+  grafana_data     ./data/grafana:/var/lib/grafana
+
+Bei leeren Ordnern (ohne cp -a) vorher den Besitzer setzen:
+
+  sudo chown -R 65534:65534 data/prometheus
+  sudo chown -R 472:0 data/grafana
+
+
+Hinweise
+--------
+- Das alte Volume bleibt als Sicherung erhalten. Erst loeschen, wenn alles laeuft:
+    docker volume rm nextcloud-schulung_nextcloud_data
+- Von Hand abgelegte Dateien zeigt Nextcloud erst nach einem Scan:
+    docker compose exec -u www-data nextcloud php occ files:scan --all
+- Dateien der Datenbank (data/db) nie von Hand aendern.
