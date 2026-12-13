@@ -1,0 +1,248 @@
+# =====================================================================
+#  Nextcloud + PostgreSQL + Monitoring (Prometheus, Grafana, Exporter)
+#  Schulungs-Blueprint, nur fuer den Betrieb im lokalen Netz (HTTP)
+#
+#  Start:     docker compose up -d
+#  Status:    docker compose ps
+#  Logs:      docker compose logs -f nextcloud
+#  Stopp:     docker compose down        (Daten in den Volumes bleiben)
+#
+#  Alle Werte mit ${...} kommen aus der Datei .env im selben Ordner.
+#  Schreibweise ${VAR:?Text}: Fehlt VAR in der .env, bricht Compose
+#  sofort ab und zeigt "Text" an. So startet nichts mit leeren Werten.
+#  Pruefen ohne Start:  docker compose config
+# =====================================================================
+
+# Projektname: wird Praefix fuer Container, Netzwerke und Volumes
+# (z. B. Volume "nextcloud-schulung_db_data")
+name: nextcloud-schulung
+
+services:
+
+  # -------------------------------------------------------------------
+  # 1) DATENBANK
+  # -------------------------------------------------------------------
+  db:
+    image: postgres:${POSTGRES_VERSION:?POSTGRES_VERSION fehlt in .env}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB fehlt in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER fehlt in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD fehlt in .env}
+    volumes:
+      - db_data:/var/lib/postgresql/data   # Datenbankdateien (persistent)
+      - ./backup:/backup                   # Ablage fuer SQL-Dumps (pg_dump)
+    networks:
+      - backend
+    healthcheck:
+      # $$ = das $ wird nicht von Compose, sondern im Container ausgewertet
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # -------------------------------------------------------------------
+  # 2) NEXTCLOUD (Apache-Variante: Webserver + PHP in einem Container)
+  # -------------------------------------------------------------------
+  nextcloud:
+    image: nextcloud:${NEXTCLOUD_VERSION:?NEXTCLOUD_VERSION fehlt in .env}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy      # erst starten, wenn die DB bereit ist
+    ports:
+      # HOST-IP:HOST-PORT:CONTAINER-PORT
+      - "${BIND_IP:?BIND_IP fehlt in .env}:${NEXTCLOUD_PORT:?NEXTCLOUD_PORT fehlt in .env}:80"
+    environment:
+      # Verbindung zur Datenbank (Hostname = Servicename "db")
+      POSTGRES_HOST: db
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB fehlt in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER fehlt in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD fehlt in .env}
+      # Automatische Installation beim ersten Start
+      NEXTCLOUD_ADMIN_USER: ${NEXTCLOUD_ADMIN_USER:?NEXTCLOUD_ADMIN_USER fehlt in .env}
+      NEXTCLOUD_ADMIN_PASSWORD: ${NEXTCLOUD_ADMIN_PASSWORD:?NEXTCLOUD_ADMIN_PASSWORD fehlt in .env}
+      # Erlaubte Adressen. Wirkt NUR bei der Erstinstallation.
+      # "nextcloud" wird fuer den Exporter und den Health-Check gebraucht.
+      # Domain spaeter ergaenzen mit:
+      #   docker compose exec -u www-data nextcloud php occ config:system:set trusted_domains 4 --value=cloud.example.de
+      NEXTCLOUD_TRUSTED_DOMAINS: "${NC_HOST:?NC_HOST fehlt in .env} localhost nextcloud"
+      PHP_UPLOAD_LIMIT: 2G
+    volumes:
+      - nextcloud_app:/var/www/html          # Programm, Apps, config.php
+      - nextcloud_data:/var/www/html/data    # Dateien der Benutzer
+    networks:
+      - frontend
+      - backend
+    healthcheck:
+      # Prueft, ob status.php "installed":true meldet
+      test: ["CMD", "php", "-r", 'exit(strpos(file_get_contents("http://localhost/status.php"), "\"installed\":true") === false ? 1 : 0);']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 180s                # Erstinstallation braucht etwas Zeit
+
+  # -------------------------------------------------------------------
+  # 3) MONITORING: Datensammler (Exporter)
+  #    Exporter lesen Werte aus und stellen sie Prometheus bereit.
+  #    Sie haben KEINE ports: -> nur intern erreichbar.
+  # -------------------------------------------------------------------
+
+  # Host-Werte: CPU, RAM, Netzwerk, Speicherplatz des Docker-Hosts
+  node-exporter:
+    image: prom/node-exporter:${NODE_EXPORTER_VERSION:?NODE_EXPORTER_VERSION fehlt in .env}
+    restart: unless-stopped
+    network_mode: host                  # sieht die echten Netzwerkkarten des Hosts
+    pid: host
+    command:
+      - --path.rootfs=/host
+      - --web.listen-address=:9100
+    volumes:
+      - /:/host:ro,rslave
+
+  # cAdvisor ("Container Advisor", ein Open-Source-Werkzeug von Google)
+  #
+  # Was es tut:
+  #   cAdvisor beobachtet ALLE Container auf diesem Host von aussen und
+  #   misst fuer jeden einzelnen, wie viel CPU, RAM, Netzwerk und
+  #   Festplatte er gerade verbraucht. Die Container selbst merken davon
+  #   nichts und muessen dafuer nichts mitbringen.
+  #
+  # Woher es die Werte nimmt:
+  #   Docker begrenzt und zaehlt den Verbrauch jedes Containers ueber
+  #   "cgroups", eine Funktion des Linux-Kernels. Die Zaehlerstaende
+  #   liegen als Dateien unter /sys/fs/cgroup. cAdvisor liest diese
+  #   Dateien und ordnet sie ueber /var/lib/docker den Containernamen zu.
+  #   Deshalb bekommt es unten die Host-Ordner nur lesend (:ro) eingehaengt.
+  #
+  # Was dabei herauskommt:
+  #   Unter http://cadvisor:8080/metrics stehen die Werte im
+  #   Prometheus-Format, z. B. container_memory_working_set_bytes.
+  #   Prometheus holt sie dort ab. Eine eigene Weboberflaeche hat
+  #   cAdvisor auch, sie ist hier aber nicht nach aussen freigegeben.
+  #
+  # Abgrenzung:
+  #   node-exporter = der Host als Ganzes
+  #   cAdvisor      = jeder Container einzeln
+  #
+  # Doku: https://github.com/google/cadvisor
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:${CADVISOR_VERSION:?CADVISOR_VERSION fehlt in .env}
+    restart: unless-stopped
+    privileged: true                    # braucht weitreichende Leserechte auf dem Host
+    devices:
+      - /dev/kmsg                       # Kernel-Meldungen, z. B. wenn ein Container wegen RAM-Mangel beendet wird
+    volumes:
+      - /:/rootfs:ro                    # Dateisystem des Hosts
+      - /var/run:/var/run:ro            # Docker-Socket: welche Container laufen?
+      - /sys:/sys:ro                    # cgroups: die eigentlichen Verbrauchszaehler
+      - /var/lib/docker/:/var/lib/docker:ro   # Zuordnung Container-ID zu Name
+      - /dev/disk/:/dev/disk:ro         # Festplatten fuer Disk-I/O
+    command:
+      - --docker_only=true              # nur Docker-Container melden, keine System-Dienste
+      - --housekeeping_interval=15s     # alle 15 s neu messen (passt zu Prometheus)
+    networks:
+      - monitoring
+
+  # Datenbank-Werte: Verbindungen, Transaktionen, Groesse
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:${POSTGRES_EXPORTER_VERSION:?POSTGRES_EXPORTER_VERSION fehlt in .env}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATA_SOURCE_URI: "db:5432/${POSTGRES_DB:?POSTGRES_DB fehlt in .env}?sslmode=disable"
+      DATA_SOURCE_USER: ${POSTGRES_USER:?POSTGRES_USER fehlt in .env}
+      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD fehlt in .env}
+    networks:
+      - backend
+      - monitoring
+
+  # Nextcloud-Werte: Benutzer, Dateien, freier Speicher, aktive Nutzer
+  nextcloud-exporter:
+    image: xperimental/nextcloud-exporter:${NEXTCLOUD_EXPORTER_VERSION:?NEXTCLOUD_EXPORTER_VERSION fehlt in .env}
+    restart: unless-stopped
+    depends_on:
+      nextcloud:
+        condition: service_healthy
+    environment:
+      NEXTCLOUD_SERVER: http://nextcloud
+      NEXTCLOUD_USERNAME: ${NEXTCLOUD_ADMIN_USER:?NEXTCLOUD_ADMIN_USER fehlt in .env}
+      NEXTCLOUD_PASSWORD: ${NEXTCLOUD_ADMIN_PASSWORD:?NEXTCLOUD_ADMIN_PASSWORD fehlt in .env}
+      NEXTCLOUD_TIMEOUT: 10s
+    networks:
+      - frontend
+      - monitoring
+
+  # Erreichbarkeit von aussen pruefen: HTTP auf Nextcloud, TCP auf die DB
+  blackbox-exporter:
+    image: prom/blackbox-exporter:${BLACKBOX_EXPORTER_VERSION:?BLACKBOX_EXPORTER_VERSION fehlt in .env}
+    restart: unless-stopped
+    networks:
+      - frontend
+      - backend
+      - monitoring
+
+  # -------------------------------------------------------------------
+  # 4) MONITORING: Speichern und Anzeigen
+  # -------------------------------------------------------------------
+
+  # Prometheus holt alle 15 s die Werte ab und speichert sie
+  prometheus:
+    image: prom/prometheus:${PROMETHEUS_VERSION:?PROMETHEUS_VERSION fehlt in .env}
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:?PROMETHEUS_RETENTION fehlt in .env}
+    ports:
+      - "${BIND_IP:?BIND_IP fehlt in .env}:${PROMETHEUS_PORT:?PROMETHEUS_PORT fehlt in .env}:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # um den node-exporter auf dem Host zu erreichen
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - monitoring
+
+  # Grafana zeigt die Werte aus Prometheus als Dashboard
+  grafana:
+    image: grafana/grafana:${GRAFANA_VERSION:?GRAFANA_VERSION fehlt in .env}
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    ports:
+      - "${BIND_IP:?BIND_IP fehlt in .env}:${GRAFANA_PORT:?GRAFANA_PORT fehlt in .env}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:?GRAFANA_ADMIN_USER fehlt in .env}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD fehlt in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro   # Datenquelle + Dashboard-Liste
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro   # Dashboard-Dateien (JSON)
+    networks:
+      - monitoring
+
+# ---------------------------------------------------------------------
+# NETZWERKE: trennen, wer mit wem sprechen darf
+# ---------------------------------------------------------------------
+networks:
+  frontend:        # Nextcloud und alles, was Nextcloud per HTTP erreichen muss
+  backend:         # Datenbank. internal: kein Weg ins Internet, keine Ports nach aussen
+    internal: true
+  monitoring:      # Prometheus, Grafana und die Exporter
+
+# ---------------------------------------------------------------------
+# VOLUMES: hier liegen alle Daten, die ein Neustart ueberleben muessen.
+# Diese Volumes (plus .env und Konfigdateien) gehoeren ins Backup.
+# ---------------------------------------------------------------------
+volumes:
+  db_data:          # PostgreSQL-Datenbank
+  nextcloud_app:    # Nextcloud-Programm, Apps, config/config.php
+  nextcloud_data:   # Benutzerdateien
+  prometheus_data:  # gesammelte Messwerte
+  grafana_data:     # Grafana-Einstellungen und Benutzer
