@@ -1,100 +1,44 @@
-# =====================================================================
-#  Nextcloud + PostgreSQL 
-#  Schulungs-Blueprint, fuer den Betrieb im lokalen Netz (HTTP)
-#
-#  Start:     docker compose up -d
-#  Status:    docker compose ps
-#  Logs:      docker compose logs -f nextcloud
-#  Stopp:     docker compose down        (Daten in den Volumes bleiben)
-#
-#  Alle Werte mit ${...} kommen aus der Datei .env im selben Ordner.
-#  Pruefen ohne Start:  docker compose config
-# =====================================================================
-
-# Projektname: Identifizierung von Container, Netzwerke und Volumes
-# (z. B. Volume "nextcloud-schulung_db_data")
-name: nextcloud-schulung
-
 services:
-
-  # -------------------------------------------------------------------
-  # 1) DATENBANK
-  # -------------------------------------------------------------------
-  db:
-    image: postgres:${POSTGRES_VERSION}
+  mariadb:
+    image: mariadb:11
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      MARIADB_DATABASE: dolidb
+      MARIADB_USER: dolidbuser
+      MARIADB_PASSWORD: ${DB_PASSWORD}
     volumes:
-      - ./pg/db_data:/var/lib/postgresql/data   # Datenbankdateien (persistent)
-      - ./backup:/backup                   # Ablage fuer SQL-Dumps (pg_dump)
-    networks:
-      - backend
+      - mariadb_data:/var/lib/mysql
     healthcheck:
-      # $$ = das $ wird nicht von Compose, sondern im Container ausgewertet
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       interval: 10s
       timeout: 5s
-      retries: 5
-      start_period: 20s
+      retries: 10
 
-  # -------------------------------------------------------------------
-  # 2) NEXTCLOUD (Apache-Variante: Webserver + PHP in einem Container)
-  # -------------------------------------------------------------------
-  nextcloud:
-    image: nextcloud:${NEXTCLOUD_VERSION}
+  web:
+    image: dolibarr/dolibarr:latest
     restart: unless-stopped
     depends_on:
-      db:
-        condition: service_healthy      # erst starten, wenn die DB bereit ist
+      mariadb:
+        condition: service_healthy
     ports:
-      # HOST-IP:HOST-PORT:CONTAINER-PORT
-      - "${BIND_IP}:${NEXTCLOUD_PORT}:80"
+      - "8081:80"
     environment:
-      # Verbindung zur Datenbank (Hostname = Servicename "db")
-      POSTGRES_HOST: db
-      POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      # Automatische Installation beim ersten Start
-      NEXTCLOUD_ADMIN_USER: ${NEXTCLOUD_ADMIN_USER}
-      NEXTCLOUD_ADMIN_PASSWORD: ${NEXTCLOUD_ADMIN_PASSWORD}
-      # Erlaubte Adressen. Wirkt NUR bei der Erstinstallation.
-      # "nextcloud" wird fuer den Exporter und den Health-Check gebraucht.
-      # Domain spaeter ergaenzen mit:
-      #   docker compose exec -u www-data nextcloud php occ config:system:set trusted_domains 4 --value=cloud.example.de
-      NEXTCLOUD_TRUSTED_DOMAINS: "${NC_HOST} localhost nextcloud"
-      PHP_UPLOAD_LIMIT: 200G
+      DOLI_DB_HOST: mariadb
+      DOLI_DB_NAME: dolidb
+      DOLI_DB_USER: dolidbuser
+      DOLI_DB_PASSWORD: ${DB_PASSWORD}
+      DOLI_URL_ROOT: ${DOLI_URL_ROOT}
+      DOLI_ADMIN_LOGIN: admin
+      DOLI_ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      DOLI_COMPANY_NAME: Schulung GmbH
+      DOLI_COMPANY_COUNTRYCODE: DE
+      DOLI_INIT_DEMO: 1
     volumes:
-      - ./nc/nextcloud_app:/var/www/html          # Programm, Apps, config.php
-      - ./nc/nextcloud_data:/var/www/html/data    # Dateien der Benutzer
-    networks:
-      - frontend
-      - backend
-    healthcheck:
-      # Prueft, ob status.php "installed":true meldet
-      test: ["CMD", "php", "-r", 'exit(strpos(file_get_contents("http://localhost/status.php"), "\"installed\":true") === false ? 1 : 0);']
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 180s                # Erstinstallation braucht etwas Zeit
+      - dolibarr_documents:/var/www/documents
+      - dolibarr_custom:/var/www/html/custom
 
-
-# ---------------------------------------------------------------------
-# NETZWERKE: trennen, wer mit wem sprechen darf
-# ---------------------------------------------------------------------
-networks:
-  frontend:        # Nextcloud und alles, was Nextcloud per HTTP erreichen muss
-  backend:         # Datenbank. internal: kein Weg ins Internet, keine Ports nach aussen
-    internal: true
-
-# ---------------------------------------------------------------------
-# VOLUMES: hier liegen alle Daten, die ein Neustart ueberleben muessen.
-# Diese Volumes (plus .env und Konfigdateien) gehoeren ins Backup.
-# ---------------------------------------------------------------------
 volumes:
-  db_data:          # PostgreSQL-Datenbank
-  nextcloud_app:    # Nextcloud-Programm, Apps, config/config.php
-  nextcloud_data:   # Benutzerdateien
+  mariadb_data:
+  dolibarr_documents:
+  dolibarr_custom:

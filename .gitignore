@@ -1,5 +1,5 @@
 .env
-pg/db_data/
-nc/nextcloud_app/
-nc/nextcloud_data/
-backup/*
+dolibarr_documents/*
+dolibarr_documents
+dolibarr_custom/*
+dolibarr_custom
