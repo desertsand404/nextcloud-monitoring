@@ -1,1 +1,5 @@
 .env
+pg/db_data/
+nc/nextcloud_app/
+nc/nextcloud_data/
+backup/*
